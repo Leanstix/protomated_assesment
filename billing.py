@@ -191,3 +191,43 @@ class InvoiceAmounts:
             # Round the total once, then derive the discount so the amounts reconcile.
             discount_amount = subtotal - total
         return cls(line_amounts, subtotal, percent, discount_amount, total)
+
+
+class Invoice:
+    """Invoice state and amounts. BillingBook will coordinate its mutations."""
+
+    def __init__(self, matter: Matter, *, discount_percent: DecimalInput = 0) -> None:
+        self._matter = matter
+        self._discount_percent = _discount_percent(discount_percent)
+        self._entries: dict[UUID, TimeEntry] = {}
+
+    @property
+    def matter_id(self) -> str:
+        return self._matter.id
+
+    @property
+    def discount_percent(self) -> Decimal:
+        return self._discount_percent
+
+    @property
+    def entries(self) -> tuple[TimeEntry, ...]:
+        return tuple(self._entries.values())
+
+    @property
+    def amounts(self) -> InvoiceAmounts:
+        return InvoiceAmounts.calculate(self._matter, self.entries, self.discount_percent)
+
+    def _add_entry(self, entry: TimeEntry) -> None:
+        if entry.matter_id != self.matter_id:
+            raise ValueError("entry belongs to a different matter")
+        if entry.id in self._entries:
+            raise ValueError("invoice already contains this time entry")
+        self._entries[entry.id] = entry
+
+    def _remove_entry(self, entry_id: UUID) -> None:
+        if entry_id not in self._entries:
+            raise ValueError("invoice does not contain this time entry")
+        del self._entries[entry_id]
+
+    def _set_discount(self, percent: DecimalInput) -> None:
+        self._discount_percent = _discount_percent(percent)

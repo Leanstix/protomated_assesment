@@ -193,13 +193,31 @@ class InvoiceAmounts:
         return cls(line_amounts, subtotal, percent, discount_amount, total)
 
 
+class InvoiceStatus(str, Enum):
+    DRAFT = "draft"
+    FINALIZED = "finalized"
+    VOIDED = "voided"
+    DISCARDED = "discarded"
+
+
 class Invoice:
-    """Invoice state and amounts. BillingBook will coordinate its mutations."""
+    """Invoice state and amounts. Mutations are reserved for BillingBook."""
 
     def __init__(self, matter: Matter, *, discount_percent: DecimalInput = 0) -> None:
         self._matter = matter
         self._discount_percent = _discount_percent(discount_percent)
         self._entries: dict[UUID, TimeEntry] = {}
+        self._status = InvoiceStatus.DRAFT
+        self._number: str | None = None
+        self._issued_amounts: InvoiceAmounts | None = None
+
+    @property
+    def status(self) -> InvoiceStatus:
+        return self._status
+
+    @property
+    def number(self) -> str | None:
+        return self._number
 
     @property
     def matter_id(self) -> str:
@@ -215,9 +233,12 @@ class Invoice:
 
     @property
     def amounts(self) -> InvoiceAmounts:
+        if self._issued_amounts is not None:
+            return self._issued_amounts
         return InvoiceAmounts.calculate(self._matter, self.entries, self.discount_percent)
 
     def _add_entry(self, entry: TimeEntry) -> None:
+        self._require_draft()
         if entry.matter_id != self.matter_id:
             raise ValueError("entry belongs to a different matter")
         if entry.id in self._entries:
@@ -225,9 +246,33 @@ class Invoice:
         self._entries[entry.id] = entry
 
     def _remove_entry(self, entry_id: UUID) -> None:
+        self._require_draft()
         if entry_id not in self._entries:
             raise ValueError("invoice does not contain this time entry")
         del self._entries[entry_id]
 
     def _set_discount(self, percent: DecimalInput) -> None:
+        self._require_draft()
         self._discount_percent = _discount_percent(percent)
+
+    def _finalize(self, number: str) -> None:
+        self._require_draft()
+        if self._matter.billing_type is BillingType.HOURLY and not self._entries:
+            raise ValueError("an hourly invoice needs at least one time entry")
+        amounts = self.amounts
+        self._issued_amounts = amounts
+        self._number = number
+        self._status = InvoiceStatus.FINALIZED
+
+    def _void(self) -> None:
+        if self.status is not InvoiceStatus.FINALIZED:
+            raise ValueError("only finalized invoices can be voided")
+        self._status = InvoiceStatus.VOIDED
+
+    def _discard(self) -> None:
+        self._require_draft()
+        self._status = InvoiceStatus.DISCARDED
+
+    def _require_draft(self) -> None:
+        if self.status is not InvoiceStatus.DRAFT:
+            raise ValueError("only draft invoices can be changed")

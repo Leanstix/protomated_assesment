@@ -1,7 +1,9 @@
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from enum import Enum
+from threading import Lock
 from types import MappingProxyType
 from uuid import UUID, uuid4
 
@@ -231,6 +233,9 @@ class Invoice:
     def entries(self) -> tuple[TimeEntry, ...]:
         return tuple(self._entries.values())
 
+    def contains_entry(self, entry_id: UUID) -> bool:
+        return entry_id in self._entries
+
     @property
     def amounts(self) -> InvoiceAmounts:
         if self._issued_amounts is not None:
@@ -241,13 +246,13 @@ class Invoice:
         self._require_draft()
         if entry.matter_id != self.matter_id:
             raise ValueError("entry belongs to a different matter")
-        if entry.id in self._entries:
+        if self.contains_entry(entry.id):
             raise ValueError("invoice already contains this time entry")
         self._entries[entry.id] = entry
 
     def _remove_entry(self, entry_id: UUID) -> None:
         self._require_draft()
-        if entry_id not in self._entries:
+        if not self.contains_entry(entry_id):
             raise ValueError("invoice does not contain this time entry")
         del self._entries[entry_id]
 
@@ -276,3 +281,78 @@ class Invoice:
     def _require_draft(self) -> None:
         if self.status is not InvoiceStatus.DRAFT:
             raise ValueError("only draft invoices can be changed")
+
+
+class BillingBook:
+    """In-memory billing records for one firm and their public mutation API."""
+
+    def __init__(self) -> None:
+        self._matters: dict[str, Matter] = {}
+        self._entries: dict[UUID, TimeEntry] = {}
+        self._invoices: set[Invoice] = set()
+        self._lock = Lock()
+
+    def register_matter(self, matter: Matter) -> None:
+        with self._lock:
+            if matter.id in self._matters:
+                raise ValueError(f"matter already registered: {matter.id}")
+            self._matters[matter.id] = matter
+
+    def register_entry(self, entry: TimeEntry) -> None:
+        with self._lock:
+            if entry.matter_id not in self._matters:
+                raise ValueError(f"unknown matter: {entry.matter_id}")
+            if entry.id in self._entries:
+                raise ValueError(f"time entry already registered: {entry.id}")
+            self._entries[entry.id] = entry
+
+    def create_draft(self, matter_id: str, *, discount_percent: DecimalInput = 0) -> Invoice:
+        with self._lock:
+            matter = self._matters.get(matter_id)
+            if matter is None:
+                raise ValueError(f"unknown matter: {matter_id}")
+            if matter.billing_type is BillingType.FLAT_FEE and any(
+                invoice.matter_id == matter_id for invoice in self._active_invoices()
+            ):
+                raise ValueError("flat-fee matter already has an active invoice")
+            invoice = Invoice(matter, discount_percent=discount_percent)
+            self._invoices.add(invoice)
+            return invoice
+
+    def add_entry(self, invoice: Invoice, entry_id: UUID) -> None:
+        with self._lock:
+            self._require_invoice(invoice)
+            entry = self._entries.get(entry_id)
+            if entry is None:
+                raise ValueError(f"unknown time entry: {entry_id}")
+            if any(
+                other is not invoice and other.contains_entry(entry_id)
+                for other in self._active_invoices()
+            ):
+                raise ValueError("time entry is already reserved by another active invoice")
+            invoice._add_entry(entry)
+
+    def remove_entry(self, invoice: Invoice, entry_id: UUID) -> None:
+        with self._lock:
+            self._require_invoice(invoice)
+            invoice._remove_entry(entry_id)
+
+    def set_discount(self, invoice: Invoice, percent: DecimalInput) -> None:
+        with self._lock:
+            self._require_invoice(invoice)
+            invoice._set_discount(percent)
+
+    def discard(self, invoice: Invoice) -> None:
+        with self._lock:
+            self._require_invoice(invoice)
+            invoice._discard()
+
+    def _require_invoice(self, invoice: Invoice) -> None:
+        if invoice not in self._invoices:
+            raise ValueError("invoice does not belong to this billing book")
+
+    def _active_invoices(self) -> Iterator[Invoice]:
+        return (
+            invoice for invoice in self._invoices
+            if invoice.status in (InvoiceStatus.DRAFT, InvoiceStatus.FINALIZED)
+        )

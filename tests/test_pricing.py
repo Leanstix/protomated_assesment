@@ -118,6 +118,22 @@ def test_discount_applies_to_the_sum_of_individually_rounded_lines():
     assert amounts.total == Decimal("12.35")
 
 
+def test_stored_amounts_keep_their_original_values_after_a_rate_override_changes():
+    matter = Matter("matter-1")
+    entries = (make_entry(minutes=60),)
+    original = InvoiceAmounts.calculate(matter, entries, 10)
+
+    matter.set_rate_override(Role.PARTNER, "500")
+    recalculated = InvoiceAmounts.calculate(matter, entries, 10)
+
+    assert original.line_amounts == (Decimal("400.00"),)
+    assert original.subtotal == Decimal("400.00")
+    assert original.discount_amount == Decimal("40.00")
+    assert original.total == Decimal("360.00")
+    assert recalculated.subtotal == Decimal("500.00")
+    assert recalculated.total == Decimal("450.00")
+
+
 @pytest.mark.parametrize(
     ("percent", "total", "discount"),
     [

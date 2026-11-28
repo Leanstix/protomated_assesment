@@ -148,6 +148,8 @@ def _discount_percent(value: DecimalInput) -> Decimal:
 
 @dataclass(frozen=True, slots=True)
 class InvoiceAmounts:
+    """Amounts calculated at a point in time using the matter's current rates."""
+
     line_amounts: tuple[Decimal, ...]
     subtotal: Decimal
     discount_percent: Decimal

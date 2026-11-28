@@ -137,3 +137,53 @@ class Matter:
         with localcontext(Context(prec=precision)):
             amount = (rate * tenths).scaleb(-1)
         return _round_usd(amount)
+
+
+def _discount_percent(value: DecimalInput) -> Decimal:
+    percent = _nonnegative_decimal(value, "discount percent")
+    if percent > 100:
+        raise ValueError("discount percent must be between 0 and 100")
+    return percent
+
+
+@dataclass(frozen=True, slots=True)
+class InvoiceAmounts:
+    line_amounts: tuple[Decimal, ...]
+    subtotal: Decimal
+    discount_percent: Decimal
+    discount_amount: Decimal
+    total: Decimal
+
+    @classmethod
+    def calculate(
+        cls,
+        matter: Matter,
+        entries: tuple[TimeEntry, ...],
+        discount_percent: DecimalInput = 0,
+    ) -> "InvoiceAmounts":
+        percent = _discount_percent(discount_percent)
+        if matter.billing_type is BillingType.FLAT_FEE:
+            if any(entry.matter_id != matter.id for entry in entries):
+                raise ValueError("entry belongs to a different matter")
+            flat_fee = matter.flat_fee
+            assert flat_fee is not None
+            line_amounts = ()
+            charges = (flat_fee,)
+        else:
+            line_amounts = tuple(matter.hourly_charge(entry) for entry in entries)
+            charges = line_amounts
+
+        # Allow for carries in the sum and every digit of the percentage factor.
+        largest_charge = max((len(charge.as_tuple().digits) for charge in charges), default=1)
+        discount_places = max(0, -percent.as_tuple().exponent) if percent else 0
+        precision = largest_charge + len(str(len(charges))) + discount_places + 3
+        with localcontext(Context(prec=precision)):
+            subtotal = sum(charges, Decimal("0.00"))
+            if percent:
+                factor = (Decimal(100) - percent).scaleb(-2)
+                total = _round_usd(subtotal * factor)
+            else:
+                total = subtotal
+            # Round the total once, then derive the discount so the amounts reconcile.
+            discount_amount = subtotal - total
+        return cls(line_amounts, subtotal, percent, discount_amount, total)

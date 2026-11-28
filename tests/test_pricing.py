@@ -1,3 +1,4 @@
+from copy import copy
 from datetime import date
 from decimal import Decimal, localcontext
 
@@ -69,6 +70,40 @@ def test_rejects_invalid_flat_fee_configuration(billing_type, flat_fee):
 def test_rejects_an_hourly_charge_from_a_different_matter():
     with pytest.raises(ValueError, match="different matter"):
         Matter("matter-1").hourly_charge(make_entry(matter_id="matter-2"))
+
+
+def test_hourly_amounts_reject_the_same_entry_twice():
+    entry = make_entry(minutes=60)
+    with pytest.raises(ValueError, match="duplicate time entry"):
+        InvoiceAmounts.calculate(Matter("matter-1"), (entry, entry))
+
+
+def test_hourly_amounts_reject_a_distinct_object_with_the_same_entry_id():
+    entry = make_entry(minutes=60)
+    duplicate = copy(entry)
+    assert duplicate is not entry
+    assert duplicate.id == entry.id
+
+    with pytest.raises(ValueError, match="duplicate time entry"):
+        InvoiceAmounts.calculate(Matter("matter-1"), (entry, make_entry(), duplicate))
+
+
+def test_flat_fee_amounts_reject_duplicate_entries():
+    matter = Matter("matter-1", BillingType.FLAT_FEE, flat_fee="200")
+    entry = make_entry(minutes=60)
+    with pytest.raises(ValueError, match="duplicate time entry"):
+        InvoiceAmounts.calculate(matter, (entry, entry))
+
+
+def test_hourly_amounts_accept_identical_work_with_distinct_entry_ids():
+    first = make_entry(minutes=60)
+    second = make_entry(minutes=60)
+    assert first.id != second.id
+
+    amounts = InvoiceAmounts.calculate(Matter("matter-1"), (first, second))
+
+    assert amounts.line_amounts == (Decimal("400.00"), Decimal("400.00"))
+    assert amounts.total == Decimal("800.00")
 
 
 def test_discount_applies_to_the_sum_of_individually_rounded_lines():

@@ -162,6 +162,8 @@ class InvoiceAmounts:
         discount_percent: DecimalInput = 0,
     ) -> "InvoiceAmounts":
         percent = _discount_percent(discount_percent)
+        if len({entry.id for entry in entries}) != len(entries):
+            raise ValueError("invoice contains a duplicate time entry")
         if matter.billing_type is BillingType.FLAT_FEE:
             if any(entry.matter_id != matter.id for entry in entries):
                 raise ValueError("entry belongs to a different matter")

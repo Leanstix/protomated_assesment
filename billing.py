@@ -1,6 +1,6 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone, tzinfo
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from enum import Enum
 from threading import Lock
@@ -286,10 +286,20 @@ class Invoice:
 class BillingBook:
     """In-memory billing records for one firm and their public mutation API."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        billing_timezone: tzinfo = timezone.utc,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if not isinstance(billing_timezone, tzinfo):
+            raise ValueError("billing_timezone must be an explicit timezone")
+        self._billing_timezone = billing_timezone
+        self._clock = clock if clock is not None else lambda: datetime.now(timezone.utc)
         self._matters: dict[str, Matter] = {}
         self._entries: dict[UUID, TimeEntry] = {}
         self._invoices: set[Invoice] = set()
+        self._last_sequence: dict[int, int] = {}
         self._lock = Lock()
 
     def register_matter(self, matter: Matter) -> None:
@@ -347,12 +357,31 @@ class BillingBook:
             self._require_invoice(invoice)
             invoice._discard()
 
+    def finalize(self, invoice: Invoice) -> str:
+        with self._lock:
+            self._require_invoice(invoice)
+            issued_at = self._clock()
+            if not isinstance(issued_at, datetime) or issued_at.utcoffset() is None:
+                raise ValueError("billing clock must return a timezone-aware datetime")
+            year = issued_at.astimezone(self._billing_timezone).year
+            sequence = self._last_sequence.get(year, 0) + 1
+            number = f"INV-{year:04d}-{sequence:04d}"
+            invoice._finalize(number)
+            self._last_sequence[year] = sequence
+            return number
+
+    def void(self, invoice: Invoice) -> None:
+        with self._lock:
+            self._require_invoice(invoice)
+            invoice._void()
+
     def _require_invoice(self, invoice: Invoice) -> None:
         if invoice not in self._invoices:
             raise ValueError("invoice does not belong to this billing book")
 
     def _active_invoices(self) -> Iterator[Invoice]:
         return (
-            invoice for invoice in self._invoices
+            invoice
+            for invoice in self._invoices
             if invoice.status in (InvoiceStatus.DRAFT, InvoiceStatus.FINALIZED)
         )

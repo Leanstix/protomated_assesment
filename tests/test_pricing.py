@@ -1,0 +1,69 @@
+from datetime import date
+from decimal import Decimal, localcontext
+
+import pytest
+
+from billing import BillingType, Matter, Role, TimeEntry
+
+
+def make_entry(matter_id="matter-1", role=Role.PARTNER, minutes=6):
+    return TimeEntry(matter_id, "Example Worker", role, date(2026, 11, 28), minutes, "Review")
+
+
+@pytest.mark.parametrize(
+    ("role", "expected"), [(Role.PARTNER, "40.00"), (Role.ASSOCIATE, "25.00"), (Role.PARALEGAL, "12.00")]
+)
+def test_hourly_charge_uses_default_rate_for_each_role(role, expected):
+    assert Matter("matter-1").hourly_charge(make_entry(role=role)) == Decimal(expected)
+
+
+def test_matter_overrides_are_role_specific_and_allow_a_zero_rate():
+    matter = Matter("matter-1")
+    other = Matter("matter-2")
+    matter.set_rate_override("partner", "123.45")
+    assert matter.effective_hourly_rate(Role.PARTNER) == Decimal("123.45")
+    assert matter.effective_hourly_rate(Role.ASSOCIATE) == Decimal("250")
+    assert other.effective_hourly_rate(Role.PARTNER) == Decimal("400")
+
+    matter.set_rate_override("partner", 0)
+    assert matter.hourly_charge(make_entry()) == Decimal("0.00")
+
+
+def test_hourly_charge_rounds_the_line_half_up_even_with_low_decimal_context_precision():
+    matter = Matter("matter-1")
+    matter.set_rate_override(Role.PARTNER, "123.45")
+    with localcontext() as context:
+        context.prec = 2
+        assert matter.hourly_charge(make_entry()) == Decimal("12.35")
+        assert matter.hourly_charge(make_entry(minutes=7)) == Decimal("24.69")
+
+
+@pytest.mark.parametrize("invalid", [True, 0.1, "invalid", "NaN", "sNaN", "Infinity", "-0.01"])
+def test_invalid_rate_leaves_the_previous_override_intact(invalid):
+    matter = Matter("matter-1")
+    matter.set_rate_override(Role.PARTNER, "390")
+    with pytest.raises(ValueError, match="hourly rate"):
+        matter.set_rate_override(Role.PARTNER, invalid)
+    assert matter.effective_hourly_rate(Role.PARTNER) == Decimal("390")
+
+
+def test_flat_fee_is_rounded_half_up_and_has_no_hourly_charge():
+    matter = Matter("matter-1", BillingType.FLAT_FEE, flat_fee="199.995")
+    assert str(matter.flat_fee) == "200.00"
+    with pytest.raises(ValueError, match="no hourly rate"):
+        matter.hourly_charge(make_entry())
+    with pytest.raises(ValueError, match="only available for hourly matters"):
+        matter.set_rate_override(Role.PARTNER, "400")
+
+
+@pytest.mark.parametrize(
+    ("billing_type", "flat_fee"), [("hourly", "10"), ("flat_fee", None), ("flat_fee", "-1"), ("flat_fee", 1.5)]
+)
+def test_rejects_invalid_flat_fee_configuration(billing_type, flat_fee):
+    with pytest.raises(ValueError, match="flat_fee"):
+        Matter("matter-1", billing_type, flat_fee=flat_fee)
+
+
+def test_rejects_an_hourly_charge_from_a_different_matter():
+    with pytest.raises(ValueError, match="different matter"):
+        Matter("matter-1").hourly_charge(make_entry(matter_id="matter-2"))

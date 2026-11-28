@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from datetime import date
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from enum import Enum
+from types import MappingProxyType
 from uuid import UUID, uuid4
 
 
@@ -44,3 +46,94 @@ class TimeEntry:
     @property
     def billable_tenths(self) -> int:
         return (self.minutes + 5) // 6
+
+
+DecimalInput = Decimal | int | str
+CENT = Decimal("0.01")
+DEFAULT_HOURLY_RATES = MappingProxyType(
+    {
+        Role.PARTNER: Decimal("400"),
+        Role.ASSOCIATE: Decimal("250"),
+        Role.PARALEGAL: Decimal("120"),
+    }
+)
+
+
+def _nonnegative_decimal(value: DecimalInput, field_name: str) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (Decimal, int, str)):
+        raise ValueError(f"{field_name} must be a decimal, integer, or decimal string")
+    try:
+        amount = Decimal(value)
+    except InvalidOperation as error:
+        raise ValueError(f"{field_name} must be a valid decimal") from error
+    if not amount.is_finite() or amount < 0:
+        raise ValueError(f"{field_name} must be finite and nonnegative")
+    return amount.copy_abs()
+
+
+def _round_usd(amount: Decimal) -> Decimal:
+    # Leave room for two decimal places and a carry into a new whole digit.
+    context = Context(prec=max(3, amount.adjusted() + 4))
+    return amount.quantize(CENT, rounding=ROUND_HALF_UP, context=context)
+
+
+class BillingType(str, Enum):
+    HOURLY = "hourly"
+    FLAT_FEE = "flat_fee"
+
+
+class Matter:
+    def __init__(
+        self,
+        matter_id: str,
+        billing_type: BillingType | str = BillingType.HOURLY,
+        *,
+        flat_fee: DecimalInput | None = None,
+    ) -> None:
+        if not isinstance(matter_id, str) or not matter_id.strip():
+            raise ValueError("matter_id must be a nonblank string")
+        self._id = matter_id
+        self._billing_type = BillingType(billing_type)
+        if self.billing_type is BillingType.FLAT_FEE:
+            if flat_fee is None:
+                raise ValueError("flat_fee is required for flat-fee matters")
+            self._flat_fee = _round_usd(_nonnegative_decimal(flat_fee, "flat_fee"))
+        elif flat_fee is not None:
+            raise ValueError("flat_fee is only available for flat-fee matters")
+        else:
+            self._flat_fee = None
+        self._rate_overrides: dict[Role, Decimal] = {}
+
+    @property
+    def id(self) -> str:
+        return self._id
+
+    @property
+    def billing_type(self) -> BillingType:
+        return self._billing_type
+
+    @property
+    def flat_fee(self) -> Decimal | None:
+        return self._flat_fee
+
+    def set_rate_override(self, role: Role | str, rate: DecimalInput) -> None:
+        if self.billing_type is BillingType.FLAT_FEE:
+            raise ValueError("rate overrides are only available for hourly matters")
+        self._rate_overrides[Role(role)] = _nonnegative_decimal(rate, "hourly rate")
+
+    def effective_hourly_rate(self, role: Role | str) -> Decimal:
+        if self.billing_type is BillingType.FLAT_FEE:
+            raise ValueError("flat-fee matters have no hourly rate")
+        role = Role(role)
+        return self._rate_overrides.get(role, DEFAULT_HOURLY_RATES[role])
+
+    def hourly_charge(self, entry: TimeEntry) -> Decimal:
+        if entry.matter_id != self.id:
+            raise ValueError("entry belongs to a different matter")
+        rate = self.effective_hourly_rate(entry.role)
+        tenths = Decimal(entry.billable_tenths)
+        # Preserve every digit of the product until rounding the line charge.
+        precision = len(rate.as_tuple().digits) + len(tenths.as_tuple().digits)
+        with localcontext(Context(prec=precision)):
+            amount = (rate * tenths).scaleb(-1)
+        return _round_usd(amount)

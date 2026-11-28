@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone, tzinfo
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
@@ -202,16 +202,22 @@ class InvoiceStatus(str, Enum):
     DISCARDED = "discarded"
 
 
+@dataclass(frozen=True, slots=True)
+class _IssuedInvoice:
+    number: str
+    entries: Mapping[UUID, TimeEntry]
+    amounts: InvoiceAmounts
+
+
 class Invoice:
     """Invoice state and amounts. Mutations are reserved for BillingBook."""
 
     def __init__(self, matter: Matter, *, discount_percent: DecimalInput = 0) -> None:
         self._matter = matter
         self._discount_percent = _discount_percent(discount_percent)
-        self._entries: dict[UUID, TimeEntry] = {}
+        self._draft_entries: dict[UUID, TimeEntry] = {}
         self._status = InvoiceStatus.DRAFT
-        self._number: str | None = None
-        self._issued_amounts: InvoiceAmounts | None = None
+        self._issued: _IssuedInvoice | None = None
 
     @property
     def status(self) -> InvoiceStatus:
@@ -219,7 +225,7 @@ class Invoice:
 
     @property
     def number(self) -> str | None:
-        return self._number
+        return self._issued.number if self._issued is not None else None
 
     @property
     def matter_id(self) -> str:
@@ -231,15 +237,19 @@ class Invoice:
 
     @property
     def entries(self) -> tuple[TimeEntry, ...]:
-        return tuple(self._entries.values())
+        return tuple(self._entry_index.values())
 
     def contains_entry(self, entry_id: UUID) -> bool:
-        return entry_id in self._entries
+        return entry_id in self._entry_index
+
+    @property
+    def _entry_index(self) -> Mapping[UUID, TimeEntry]:
+        return self._issued.entries if self._issued is not None else self._draft_entries
 
     @property
     def amounts(self) -> InvoiceAmounts:
-        if self._issued_amounts is not None:
-            return self._issued_amounts
+        if self._issued is not None:
+            return self._issued.amounts
         return InvoiceAmounts.calculate(self._matter, self.entries, self.discount_percent)
 
     def _add_entry(self, entry: TimeEntry) -> None:
@@ -248,13 +258,13 @@ class Invoice:
             raise ValueError("entry belongs to a different matter")
         if self.contains_entry(entry.id):
             raise ValueError("invoice already contains this time entry")
-        self._entries[entry.id] = entry
+        self._draft_entries[entry.id] = entry
 
     def _remove_entry(self, entry_id: UUID) -> None:
         self._require_draft()
         if not self.contains_entry(entry_id):
             raise ValueError("invoice does not contain this time entry")
-        del self._entries[entry_id]
+        del self._draft_entries[entry_id]
 
     def _set_discount(self, percent: DecimalInput) -> None:
         self._require_draft()
@@ -262,11 +272,13 @@ class Invoice:
 
     def _finalize(self, number: str) -> None:
         self._require_draft()
-        if self._matter.billing_type is BillingType.HOURLY and not self._entries:
+        # Copy before wrapping so a shallow copy of the draft cannot alter the issued index.
+        entries = MappingProxyType(self._draft_entries.copy())
+        if self._matter.billing_type is BillingType.HOURLY and not entries:
             raise ValueError("an hourly invoice needs at least one time entry")
-        amounts = self.amounts
-        self._issued_amounts = amounts
-        self._number = number
+        amounts = InvoiceAmounts.calculate(self._matter, tuple(entries.values()), self.discount_percent)
+        self._issued = _IssuedInvoice(number, entries, amounts)
+        self._draft_entries = {}
         self._status = InvoiceStatus.FINALIZED
 
     def _void(self) -> None:

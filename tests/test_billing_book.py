@@ -122,6 +122,40 @@ def test_finalized_entry_is_reserved_and_void_releases_it_without_reusing_number
     assert replacement.amounts.total == Decimal("500.00")
 
 
+@pytest.mark.parametrize("edit", ["add", "remove"])
+def test_copy_of_draft_cannot_change_issued_entries_or_reservations(book, edit):
+    original_entry, extra_entry = make_entry(), make_entry()
+    for entry in (original_entry, extra_entry):
+        book.register_entry(entry)
+    issued = book.create_draft("hourly")
+    book.add_entry(issued, original_entry.id)
+    copied_draft = copy(issued)
+    number = book.finalize(issued)
+
+    if edit == "add":
+        copied_draft._add_entry(extra_entry)
+        assert copied_draft.entries == (original_entry, extra_entry)
+    else:
+        copied_draft._remove_entry(original_entry.id)
+        assert copied_draft.entries == ()
+
+    assert issued.entries == (original_entry,)
+    assert issued.amounts.line_amounts == (Decimal("400.00"),)
+    assert issued.amounts.total == Decimal("400.00")
+    replacement = book.create_draft("hourly")
+    with pytest.raises(ValueError, match="another active invoice"):
+        book.add_entry(replacement, original_entry.id)
+    book.add_entry(replacement, extra_entry.id)
+
+    book.void(issued)
+    book.remove_entry(replacement, extra_entry.id)
+    book.add_entry(replacement, original_entry.id)
+    assert book.finalize(replacement) != number
+    assert replacement.amounts.total == Decimal("400.00")
+    assert issued.entries == (original_entry,)
+    assert issued.amounts.total == Decimal("400.00")
+
+
 def test_finalized_flat_fee_blocks_another_charge_until_voided(book):
     first = book.create_draft("flat")
     book.finalize(first)
